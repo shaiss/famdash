@@ -3,7 +3,7 @@ import { fetchBukzSnapshot, fetchFamPollSnapshot } from "@/lib/feeds";
 
 export default async function DashboardPage() {
   const [bukz, fampoll] = await Promise.all([
-    fetchBukzSnapshot({ limit: 4 }),
+    fetchBukzSnapshot({ limit: 10 }),
     fetchFamPollSnapshot({ limit: 4 }),
   ]);
 

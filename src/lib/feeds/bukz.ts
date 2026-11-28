@@ -247,10 +247,50 @@ function tidy(text: string): string {
     .trim();
 }
 
+/**
+ * Locked producer copy (Bukz `docs/feed.md`), matched as whole strings.
+ * Exact match only: no partial or case-insensitive matches. None contain
+ * digits, `$`, names, or liability words. Group labels (variance titles) are
+ * not listed, so those titles fall back to the kind label.
+ */
+const LOCKED_COPY = new Set<string>([
+  "Cash outlook",
+  "Overall light is green.",
+  "Overall light is yellow.",
+  "Overall light is red.",
+  "Transactions are missing a category",
+  "Rows in the focus month with no category.",
+  "Scheduled bills look covered",
+  "Bill coverage needs a look",
+  "Bill coverage is tight",
+  "Scheduled-bill coverage for the window.",
+  "Month-ahead funding is on hold",
+  "Month-ahead funding is partial",
+  "Month-ahead funding is in place",
+  "Month-ahead funding band.",
+  "Category group compared with its plan.",
+]);
+
+const MONTH = "\\d{4}-(?:0[1-9]|1[0-2])";
+
+/** Locked uncategorized count templates: whole-string, integer count only. */
+const LOCKED_COUNT_COPY: readonly RegExp[] = [
+  /^\d{1,6} uncategorized$/,
+  new RegExp(`^\\d{1,6} rows in ${MONTH} still need a category\\.$`),
+  new RegExp(`^No uncategorized rows in ${MONTH}\\.$`),
+];
+
+function isLockedCopy(value: string): boolean {
+  return LOCKED_COPY.has(value) || LOCKED_COUNT_COPY.some((re) => re.test(value));
+}
+
 /** Title/summary projection: no money figures, no PII, no liability text. */
 function projectCopy(value: unknown): string | undefined {
   if (typeof value !== "string") {
     return undefined;
+  }
+  if (isLockedCopy(value.trim())) {
+    return value.trim();
   }
   const cleaned = tidy(stripMoney(stripPii(stripLiabilityText(value))));
   if (!cleaned) {
@@ -342,6 +382,59 @@ function errorItems(message: string): FeedItem[] {
   ];
 }
 
+/** Per-kind meta keys passed through, with a strict value check each. */
+const META_PASSTHROUGH: Record<string, { kind: BukzV0Kind; accepts: RegExp }> = {
+  count: { kind: "uncategorized", accepts: /^\d{1,6}$/ },
+  month: { kind: "uncategorized", accepts: new RegExp(`^${MONTH}$`) },
+  light: { kind: "cash_outlook", accepts: /^(?:green|yellow|red)$/ },
+  band: { kind: "budget_funding", accepts: /^(?:hold|partial|funded)$/ },
+  coverage: { kind: "bill_coverage", accepts: /^(?:covered|watch|short)$/ },
+};
+
+/** Keep only allowlisted keys whose value is a bare integer or enum token. */
+function projectMeta(raw: RawBukzItem, kind: BukzV0Kind): Record<string, string> {
+  const out: Record<string, string> = {};
+  const source = raw.meta;
+  if (!source || typeof source !== "object") {
+    return out;
+  }
+  for (const [key, rule] of Object.entries(META_PASSTHROUGH)) {
+    if (rule.kind !== kind) {
+      continue;
+    }
+    const value = source[key];
+    const text =
+      typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+        ? String(value)
+        : typeof value === "string"
+          ? value.trim()
+          : "";
+    if (rule.accepts.test(text)) {
+      out[key] = text;
+    }
+  }
+  return out;
+}
+
+/**
+ * Date-only display, e.g. "Nov 28". A UTC-midnight stamp is a calendar date
+ * (the producer's date-only value), so it is shown as that date; converting
+ * it to New York would roll it back a day. Any other instant is shown as its
+ * America/New_York calendar date.
+ */
+export function formatBukzDate(iso: string): string {
+  const parsed = new Date(iso);
+  if (Number.isNaN(parsed.getTime())) {
+    return iso;
+  }
+  const dateOnly = /^\d{4}-\d{2}-\d{2}T00:00:00(?:\.0+)?Z$/.test(iso);
+  return new Intl.DateTimeFormat("en-US", {
+    month: "short",
+    day: "numeric",
+    timeZone: dateOnly ? "UTC" : "America/New_York",
+  }).format(parsed);
+}
+
 function normalizeItem(raw: unknown, index: number): FeedItem | null {
   if (!raw || typeof raw !== "object") {
     return null;
@@ -354,6 +447,7 @@ function normalizeItem(raw: unknown, index: number): FeedItem | null {
   }
 
   const meta: Record<string, string> = {
+    ...projectMeta(item, kind),
     integration: "bukz",
     mode: "live",
     kind,

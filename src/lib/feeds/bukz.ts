@@ -395,10 +395,84 @@ function extractItemArray(payload: unknown): unknown[] {
   return [];
 }
 
-async function fetchLiveItems(
+const BUKZ_FEED_LOG_PREFIX = "[bukz-feed]";
+
+/** Allowlisted tokens only: kind, status, id, mode, or an ISO fetchedAt. */
+function logSafeToken(value: unknown): string {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  if (typeof value !== "string") {
+    return "-";
+  }
+  const trimmed = value.trim();
+  if (!/^[A-Za-z0-9_.:-]{1,80}$/.test(trimmed)) {
+    return "-";
+  }
+  return trimmed;
+}
+
+function readTopLevelStatus(payload: unknown): string | null {
+  if (!payload || typeof payload !== "object") {
+    return null;
+  }
+  const status = (payload as Record<string, unknown>).status;
+  if (status === "ok" || status === "error" || status === "stub") {
+    return status;
+  }
+  return null;
+}
+
+type BukzFeedLogSummary = {
+  topLevelStatus: string | null;
+  httpStatus: number | null;
+  items: FeedItem[];
+  fetchedAt: string;
+  mode: FeedSnapshot["mode"];
+};
+
+/**
+ * Server-only status log for Vercel runtime grep. Never includes title,
+ * summary, body, amounts, PII, headers, or the API key.
+ */
+function logBukzFeedRead(summary: BukzFeedLogSummary): void {
+  for (const item of summary.items) {
+    console.info(
+      `${BUKZ_FEED_LOG_PREFIX} item kind=${logSafeToken(item.meta?.kind)} status=${logSafeToken(item.status)} id=${logSafeToken(item.id)}`,
+    );
+  }
+  console.info(
+    `${BUKZ_FEED_LOG_PREFIX} read status=${logSafeToken(summary.topLevelStatus)} httpStatus=${summary.httpStatus ?? "-"} itemCount=${summary.items.length} fetchedAt=${logSafeToken(summary.fetchedAt)} mode=${logSafeToken(summary.mode)}`,
+  );
+}
+
+class BukzUpstreamError extends Error {
+  readonly httpStatus?: number;
+
+  constructor(message: string, httpStatus?: number) {
+    super(message);
+    this.name = "BukzUpstreamError";
+    this.httpStatus = httpStatus;
+  }
+}
+
+function httpStatusFromError(error: unknown): number | null {
+  if (error instanceof BukzUpstreamError && typeof error.httpStatus === "number") {
+    return error.httpStatus;
+  }
+  return null;
+}
+
+type LiveFeedRead = {
+  items: FeedItem[];
+  httpStatus: number;
+  topLevelStatus: string | null;
+};
+
+async function fetchLiveRead(
   credentials: BukzCredentials,
   limit: number,
-): Promise<FeedItem[]> {
+): Promise<LiveFeedRead> {
   const url = new URL("/api/feed/recent", `${credentials.baseUrl}/`);
   url.searchParams.set("limit", String(limit));
 
@@ -411,16 +485,38 @@ async function fetchLiveItems(
     cache: "no-store",
   });
 
+  const httpStatus = response.status;
   if (!response.ok) {
-    throw new Error(`Bukz upstream returned ${response.status}`);
+    throw new BukzUpstreamError(
+      `Bukz upstream returned ${httpStatus}`,
+      httpStatus,
+    );
   }
 
-  const payload: unknown = await response.json();
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw new BukzUpstreamError("Bukz upstream returned non-JSON", httpStatus);
+  }
+
   const items = extractItemArray(payload)
     .map((entry, index) => normalizeItem(entry, index))
     .filter((entry): entry is FeedItem => entry !== null);
 
-  return orderForThisWeek(items).slice(0, limit);
+  return {
+    items: orderForThisWeek(items).slice(0, limit),
+    httpStatus,
+    topLevelStatus: readTopLevelStatus(payload),
+  };
+}
+
+async function fetchLiveItems(
+  credentials: BukzCredentials,
+  limit: number,
+): Promise<FeedItem[]> {
+  const read = await fetchLiveRead(credentials, limit);
+  return read.items;
 }
 
 /**
@@ -458,31 +554,55 @@ export async function fetchBukzSnapshot(
 
   if (!credentials) {
     const items = await client.listRecent(options);
-    return {
+    const snapshot: FeedSnapshot = {
       source: "bukz",
       items,
       fetchedAt,
       mode: "stub",
       note: "This week is on placeholder items. Set BUKZ_API_BASE_URL and BUKZ_API_KEY for the live feed.",
     };
+    logBukzFeedRead({
+      topLevelStatus: null,
+      httpStatus: null,
+      items: snapshot.items,
+      fetchedAt: snapshot.fetchedAt,
+      mode: snapshot.mode,
+    });
+    return snapshot;
   }
 
   try {
-    const items = await fetchLiveItems(credentials, options?.limit ?? 5);
-    return {
+    const read = await fetchLiveRead(credentials, options?.limit ?? 5);
+    const snapshot: FeedSnapshot = {
       source: "bukz",
-      items,
+      items: read.items,
       fetchedAt,
       mode: "live",
       note: "Live Bukz feed for this week.",
     };
-  } catch {
-    return {
+    logBukzFeedRead({
+      topLevelStatus: read.topLevelStatus,
+      httpStatus: read.httpStatus,
+      items: snapshot.items,
+      fetchedAt: snapshot.fetchedAt,
+      mode: snapshot.mode,
+    });
+    return snapshot;
+  } catch (error) {
+    const snapshot: FeedSnapshot = {
       source: "bukz",
       items: errorItems("Live Bukz feed request failed."),
       fetchedAt,
       mode: "live",
       note: "This week could not load the live Bukz feed.",
     };
+    logBukzFeedRead({
+      topLevelStatus: null,
+      httpStatus: httpStatusFromError(error),
+      items: snapshot.items,
+      fetchedAt: snapshot.fetchedAt,
+      mode: snapshot.mode,
+    });
+    return snapshot;
   }
 }

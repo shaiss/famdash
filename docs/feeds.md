@@ -177,12 +177,28 @@ Items with a missing or unknown kind are dropped. They are not relabeled.
   the strip rules above. Variance titles carry a group label, so they fall
   back to the kind label. Category, payee, and account names stay out of v0.
 - **Meta pass-through, per kind, value-checked:** `count` (integer) and
-  `month` (`YYYY-MM`) on `uncategorized`; `light` on `cash_outlook`; `band`
-  on `budget_funding`; `coverage` on `bill_coverage`. Counts are bare
-  integers (no `$`, no decimals, no sign). Other meta keys are dropped.
+  `month` (`YYYY-MM`) on `uncategorized`; `light` on `cash_outlook`; `band`,
+  `overGroups`, `underGroups`, and `onGroups` on `budget_funding`;
+  `coverage`, `coveredCount`, and `atRiskCount` on `bill_coverage`;
+  `direction` (`over` or `under` only) on `variance_flag`. Count keys are
+  bare non-negative integers of at most 6 digits (no `$`, no decimals, no
+  sign). Other meta keys, including `group` and category names, are
+  dropped.
+- **Count copy is built in famdash from validated meta**, not from
+  producer text: `{count} uncategorized`; `{coveredCount} covered,
+  {atRiskCount} at risk` (both keys required); `{overGroups} over,
+  {underGroups} under, {onGroups} on plan` (all three required); variance
+  title `Over` or `Under` from `direction`. light, band, and coverage
+  still appear in the locked producer copy. `month` is kept in meta but
+  is not rendered on its own. Variance never shows a group or category
+  name.
 - Bukz rows show a date only (e.g. `Nov 28`), no time. A UTC-midnight
   `occurredAt` is shown as that calendar date; other instants use
   America/New_York.
+- Optional top-level `pulledAt`: if it is a valid ISO timestamp, the
+  snapshot note appends `Updated <time> ET` in America/New_York (for
+  example `Updated 5:07 PM ET`). If it is missing or invalid, nothing is
+  added.
 
 #### This-week family view
 

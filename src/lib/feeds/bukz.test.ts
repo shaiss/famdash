@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, it } from "node:test";
 
 // Node runs this file directly (type stripping), so the import needs `.ts`.
 // @ts-expect-error TS5097: .ts extension is only needed for the node runner
-import { fetchBukzSnapshot, formatBukzDate } from "./bukz.ts";
+import { fetchBukzSnapshot, formatBukzDate, formatBukzUpdated } from "./bukz.ts";
 
 // Synthetic fixtures only: no real budget data, names, emails, or secrets.
 const realFetch = globalThis.fetch;
@@ -23,17 +23,29 @@ function raw(kind: string, fields: Record<string, unknown> = {}) {
   };
 }
 
-async function project(items: unknown[], limit = 10) {
+async function project(
+  items: unknown[],
+  limit = 10,
+  extra: Record<string, unknown> = {},
+) {
   process.env.BUKZ_API_BASE_URL = "https://bukz.example.invalid";
   process.env.BUKZ_API_KEY = "test-placeholder";
   globalThis.fetch = (async () =>
-    new Response(JSON.stringify({ items }), { status: 200 })) as typeof fetch;
-  const snapshot = await fetchBukzSnapshot({ limit });
+    new Response(JSON.stringify({ items, ...extra }), { status: 200 })) as typeof fetch;
+  return fetchBukzSnapshot({ limit });
+}
+
+async function projectItems(
+  items: unknown[],
+  limit = 10,
+  extra: Record<string, unknown> = {},
+) {
+  const snapshot = await project(items, limit, extra);
   return snapshot.items;
 }
 
 async function one(item: unknown) {
-  const items = await project([item]);
+  const items = await projectItems([item]);
   assert.equal(items.length, 1);
   return items[0];
 }
@@ -181,7 +193,7 @@ describe("copy sanitizer still strips", () => {
 
 describe("meta pass-through", () => {
   it("keeps count, month, light, band, coverage on their own kind", async () => {
-    const items = await project([
+    const items = await projectItems([
       raw("uncategorized", { meta: { count: "3", month: "2026-11" } }),
       raw("cash_outlook", { meta: { light: "yellow" } }),
       raw("budget_funding", { meta: { band: "partial" } }),
@@ -200,9 +212,10 @@ describe("meta pass-through", () => {
     assert.equal(item.meta?.count, "7");
   });
 
-  it("drops unknown meta keys, including group and direction", async () => {
+  it("drops unknown meta keys, including group names", async () => {
     const item = await one(
       raw("variance_flag", {
+        title: "Example Living is over",
         meta: {
           group: "Example Living",
           direction: "over",
@@ -214,11 +227,16 @@ describe("meta pass-through", () => {
         },
       }),
     );
-    assert.deepEqual(item.meta, {
-      integration: "bukz",
-      mode: "live",
-      kind: "variance_flag",
-    });
+    assert.equal(item.meta?.direction, "over");
+    assert.equal(item.meta?.group, undefined);
+    assert.equal(item.meta?.windowDays, undefined);
+    assert.equal(item.meta?.cacheAge, undefined);
+    assert.equal(item.meta?.category, undefined);
+    assert.equal(item.meta?.payee, undefined);
+    const serialized = JSON.stringify(item);
+    assert.ok(!serialized.includes("Living"));
+    assert.ok(!serialized.includes("Groceries"));
+    assert.ok(!serialized.includes("Payee"));
   });
 
   it("drops a key sent on the wrong kind", async () => {
@@ -311,3 +329,166 @@ describe("formatBukzDate", () => {
     assert.equal(formatBukzDate("not-a-date"), "not-a-date");
   });
 });
+
+describe("count copy from validated meta", () => {
+  it("renders uncategorized count as N uncategorized", async () => {
+    const item = await one(
+      raw("uncategorized", {
+        title: "Transactions are missing a category",
+        summary: "Rows in the focus month with no category.",
+        meta: { count: "3", month: "2026-11" },
+      }),
+    );
+    assert.equal(item.title, "3 uncategorized");
+    assert.equal(item.summary, "Rows in the focus month with no category.");
+    assert.equal(item.meta?.count, "3");
+    assert.equal(item.meta?.month, "2026-11");
+    const zero = await one(raw("uncategorized", { meta: { count: 0 } }));
+    assert.equal(zero.title, "0 uncategorized");
+  });
+
+  it("prefers validated meta over producer count text", async () => {
+    const item = await one(
+      raw("uncategorized", {
+        title: "3 uncategorized",
+        meta: { count: "5" },
+      }),
+    );
+    assert.equal(item.title, "5 uncategorized");
+  });
+
+  it("renders bill coverage counts as N covered, M at risk", async () => {
+    const item = await one(
+      raw("bill_coverage", {
+        title: "Bill coverage is tight",
+        summary: "Scheduled-bill coverage for the window.",
+        meta: { coverage: "short", coveredCount: "2", atRiskCount: "1" },
+      }),
+    );
+    assert.equal(item.title, "Bill coverage is tight");
+    assert.equal(item.summary, "2 covered, 1 at risk");
+    assert.equal(item.meta?.coverage, "short");
+  });
+
+  it("renders funding group tallies as N over, M under, K on plan", async () => {
+    const item = await one(
+      raw("budget_funding", {
+        title: "Month-ahead funding is partial",
+        summary: "Month-ahead funding band.",
+        meta: { band: "partial", overGroups: "2", underGroups: "1", onGroups: "1" },
+      }),
+    );
+    assert.equal(item.title, "Month-ahead funding is partial");
+    assert.equal(item.summary, "2 over, 1 under, 1 on plan");
+    assert.equal(item.meta?.band, "partial");
+  });
+
+  it("renders variance direction as Over or Under, never a group name", async () => {
+    const over = await one(
+      raw("variance_flag", {
+        title: "Example Living is over",
+        summary: "Category group compared with its plan.",
+        meta: { direction: "over", group: "Example Living" },
+      }),
+    );
+    assert.equal(over.title, "Over");
+    assert.equal(over.summary, "Category group compared with its plan.");
+    assert.equal(over.meta?.direction, "over");
+    assert.equal(over.meta?.group, undefined);
+    assert.ok(!JSON.stringify(over).includes("Living"));
+
+    const under = await one(raw("variance_flag", { meta: { direction: "under" } }));
+    assert.equal(under.title, "Under");
+  });
+
+  it("does not invent a count template when a required key is missing", async () => {
+    const bills = await one(
+      raw("bill_coverage", {
+        summary: "Scheduled-bill coverage for the window.",
+        meta: { coveredCount: "2" },
+      }),
+    );
+    assert.equal(bills.summary, "Scheduled-bill coverage for the window.");
+    assert.equal(bills.meta?.coveredCount, "2");
+    assert.equal(bills.meta?.atRiskCount, undefined);
+
+    const funding = await one(
+      raw("budget_funding", {
+        summary: "Month-ahead funding band.",
+        meta: { overGroups: "2", underGroups: "1" },
+      }),
+    );
+    assert.equal(funding.summary, "Month-ahead funding band.");
+  });
+
+  it("drops decimals, currency, negatives, and oversized count values", async () => {
+    const bad = ["$2", "2.5", "-1", "1,000", "1234567", "2 apples"];
+    for (const value of bad) {
+      const item = await one(
+        raw("bill_coverage", {
+          summary: "Scheduled-bill coverage for the window.",
+          meta: { coveredCount: value, atRiskCount: "1" },
+        }),
+      );
+      assert.equal(item.meta?.coveredCount, undefined, String(value));
+      assert.equal(item.summary, "Scheduled-bill coverage for the window.", String(value));
+    }
+    const funding = await one(
+      raw("budget_funding", {
+        summary: "Month-ahead funding band.",
+        meta: { overGroups: "2.0", underGroups: "-1", onGroups: "$3" },
+      }),
+    );
+    assert.equal(funding.meta?.overGroups, undefined);
+    assert.equal(funding.meta?.underGroups, undefined);
+    assert.equal(funding.meta?.onGroups, undefined);
+    assert.equal(funding.summary, "Month-ahead funding band.");
+  });
+
+  it("drops a string direction outside the enum and does not render it", async () => {
+    for (const direction of ["on", "sideways", "OVER", "over plan"]) {
+      const item = await one(
+        raw("variance_flag", {
+          title: "Example Living is over",
+          meta: { direction, group: "Example Living" },
+        }),
+      );
+      assert.equal(item.meta?.direction, undefined, String(direction));
+      assert.equal(item.title, "Variance flag", String(direction));
+      assert.ok(!JSON.stringify(item).includes("Living"));
+    }
+  });
+});
+
+describe("formatBukzUpdated / pulledAt", () => {
+  it("appends Updated <time> ET for a valid ISO pulledAt", async () => {
+    assert.equal(formatBukzUpdated("2026-11-28T22:07:00.000Z"), "Updated 5:07 PM ET");
+    const snapshot = await project(
+      [raw("cash_outlook", { title: "Cash outlook" })],
+      10,
+      { pulledAt: "2026-11-28T22:07:00.000Z" },
+    );
+    assert.equal(snapshot.note, "Live Bukz feed for this week. Updated 5:07 PM ET");
+    assert.equal(snapshot.items[0]?.title, "Cash outlook");
+  });
+
+  it("shows nothing when pulledAt is absent or invalid", async () => {
+    const absent = await project([raw("cash_outlook")]);
+    assert.equal(absent.note, "Live Bukz feed for this week.");
+    const bad = [
+      "not-a-date",
+      "2026-11-28",
+      "",
+      "2026-13-01T00:00:00.000Z",
+      "November 28, 2026 5:07 PM",
+    ];
+    for (const pulledAt of bad) {
+      assert.equal(formatBukzUpdated(pulledAt), undefined, pulledAt);
+      const snapshot = await project([raw("cash_outlook")], 10, { pulledAt });
+      assert.equal(snapshot.note, "Live Bukz feed for this week.", pulledAt);
+    }
+    assert.equal(formatBukzUpdated(123), undefined);
+    assert.equal(formatBukzUpdated(undefined), undefined);
+  });
+});
+

@@ -383,12 +383,20 @@ function errorItems(message: string): FeedItem[] {
 }
 
 /** Per-kind meta keys passed through, with a strict value check each. */
+const COUNT_VALUE = /^\d{1,6}$/;
+
 const META_PASSTHROUGH: Record<string, { kind: BukzV0Kind; accepts: RegExp }> = {
-  count: { kind: "uncategorized", accepts: /^\d{1,6}$/ },
+  count: { kind: "uncategorized", accepts: COUNT_VALUE },
   month: { kind: "uncategorized", accepts: new RegExp(`^${MONTH}$`) },
   light: { kind: "cash_outlook", accepts: /^(?:green|yellow|red)$/ },
   band: { kind: "budget_funding", accepts: /^(?:hold|partial|funded)$/ },
   coverage: { kind: "bill_coverage", accepts: /^(?:covered|watch|short)$/ },
+  coveredCount: { kind: "bill_coverage", accepts: COUNT_VALUE },
+  atRiskCount: { kind: "bill_coverage", accepts: COUNT_VALUE },
+  overGroups: { kind: "budget_funding", accepts: COUNT_VALUE },
+  underGroups: { kind: "budget_funding", accepts: COUNT_VALUE },
+  onGroups: { kind: "budget_funding", accepts: COUNT_VALUE },
+  direction: { kind: "variance_flag", accepts: /^(?:over|under)$/ },
 };
 
 /** Keep only allowlisted keys whose value is a bare integer or enum token. */
@@ -422,6 +430,83 @@ function projectMeta(raw: RawBukzItem, kind: BukzV0Kind): Record<string, string>
  * it to New York would roll it back a day. Any other instant is shown as its
  * America/New_York calendar date.
  */
+/**
+ * Build title/summary from validated meta, not from producer text.
+ * Templates are fixed here. Missing keys mean that template is skipped.
+ * light, band, and coverage already appear in locked producer copy.
+ */
+function applyMetaCopy(
+  kind: BukzV0Kind,
+  meta: Record<string, string>,
+  title: string,
+  summary: string | undefined,
+): { title: string; summary: string | undefined } {
+  if (kind === "uncategorized" && meta.count) {
+    title = `${meta.count} uncategorized`;
+  }
+  if (kind === "bill_coverage" && meta.coveredCount && meta.atRiskCount) {
+    summary = `${meta.coveredCount} covered, ${meta.atRiskCount} at risk`;
+  }
+  if (
+    kind === "budget_funding" &&
+    meta.overGroups &&
+    meta.underGroups &&
+    meta.onGroups
+  ) {
+    summary = `${meta.overGroups} over, ${meta.underGroups} under, ${meta.onGroups} on plan`;
+  }
+  if (kind === "variance_flag" && (meta.direction === "over" || meta.direction === "under")) {
+    title = meta.direction === "over" ? "Over" : "Under";
+  }
+  return { title, summary };
+}
+
+const ISO_INSTANT =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+/**
+ * Optional top-level `pulledAt`, e.g. "Updated 5:07 PM ET" in America/New_York.
+ * Invalid or missing values yield undefined (show nothing).
+ */
+export function formatBukzUpdated(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const trimmed = value.trim();
+  if (!ISO_INSTANT.test(trimmed)) {
+    return undefined;
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed)) {
+    return undefined;
+  }
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone: "America/New_York",
+    hour: "numeric",
+    minute: "2-digit",
+    hour12: true,
+  }).formatToParts(new Date(parsed));
+  const hour = parts.find((part) => part.type === "hour")?.value;
+  const minute = parts.find((part) => part.type === "minute")?.value;
+  const period = parts.find((part) => part.type === "dayPeriod")?.value;
+  if (!hour || !minute || !period) {
+    return undefined;
+  }
+  return `Updated ${hour}:${minute} ${period} ET`;
+}
+
+function withUpdatedNote(note: string, pulledAt: unknown): string {
+  const updated = formatBukzUpdated(pulledAt);
+  return updated ? `${note} ${updated}` : note;
+}
+
+function readPulledAt(payload: unknown): unknown {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return undefined;
+  }
+  return (payload as Record<string, unknown>).pulledAt;
+}
+
 export function formatBukzDate(iso: string): string {
   const parsed = new Date(iso);
   if (Number.isNaN(parsed.getTime())) {
@@ -457,18 +542,24 @@ function normalizeItem(raw: unknown, index: number): FeedItem | null {
     meta.liabilityWatch = liabilityWatch;
   }
 
+  const copy = applyMetaCopy(
+    kind,
+    meta,
+    projectCopy(item.title) ?? BUKZ_KIND_LABELS[kind],
+    projectCopy(item.summary),
+  );
+
   const normalized: FeedItem = {
     id: projectId(item.id, index),
     source: "bukz",
-    title: projectCopy(item.title) ?? BUKZ_KIND_LABELS[kind],
+    title: copy.title,
     occurredAt: projectOccurredAt(item.occurredAt),
     status: item.status === "error" || item.status === "stub" ? item.status : "ok",
     meta,
   };
 
-  const summary = projectCopy(item.summary);
-  if (summary) {
-    normalized.summary = summary;
+  if (copy.summary) {
+    normalized.summary = copy.summary;
   }
 
   return normalized;
@@ -561,6 +652,7 @@ type LiveFeedRead = {
   items: FeedItem[];
   httpStatus: number;
   topLevelStatus: string | null;
+  pulledAt: unknown;
 };
 
 async function fetchLiveRead(
@@ -602,6 +694,7 @@ async function fetchLiveRead(
     items: orderForThisWeek(items).slice(0, limit),
     httpStatus,
     topLevelStatus: readTopLevelStatus(payload),
+    pulledAt: readPulledAt(payload),
   };
 }
 
@@ -672,7 +765,7 @@ export async function fetchBukzSnapshot(
       items: read.items,
       fetchedAt,
       mode: "live",
-      note: "Live Bukz feed for this week.",
+      note: withUpdatedNote("Live Bukz feed for this week.", read.pulledAt),
     };
     logBukzFeedRead({
       topLevelStatus: read.topLevelStatus,

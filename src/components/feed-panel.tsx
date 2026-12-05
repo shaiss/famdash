@@ -1,4 +1,5 @@
 import type { FeedSnapshot } from "@/lib/feeds";
+import { formatBukzDate } from "@/lib/feeds/bukz";
 
 /** Display labels for locked Bukz v0 kinds. Unknown kinds are not rendered. */
 const BUKZ_KIND_LABELS: Record<string, string> = {
@@ -14,7 +15,10 @@ type FeedPanelProps = {
   heading: string;
 };
 
-function formatWhen(iso: string): string {
+function formatWhen(iso: string, source: FeedSnapshot["source"]): string {
+  if (source === "bukz") {
+    return formatBukzDate(iso);
+  }
   try {
     return new Intl.DateTimeFormat("en", {
       dateStyle: "medium",
@@ -101,7 +105,7 @@ export function FeedPanel({ snapshot, heading }: FeedPanelProps) {
                   dateTime={item.occurredAt}
                   className="shrink-0 text-xs text-[var(--muted)]"
                 >
-                  {formatWhen(item.occurredAt)}
+                  {formatWhen(item.occurredAt, snapshot.source)}
                 </time>
               </a>
             ) : (
@@ -123,7 +127,7 @@ export function FeedPanel({ snapshot, heading }: FeedPanelProps) {
                   dateTime={item.occurredAt}
                   className="shrink-0 text-xs text-[var(--muted)]"
                 >
-                  {formatWhen(item.occurredAt)}
+                  {formatWhen(item.occurredAt, snapshot.source)}
                 </time>
               </div>
             )}
